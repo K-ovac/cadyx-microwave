@@ -1684,11 +1684,17 @@ impl Panel {
         let (um_ram, um_vram, um_inplace, um_refused) = crate::um::panel_counts();
         let adapter = self.adapter.get_or_insert_with(|| gpu_name(host)).clone();
 
-        let mode_tag = if crate::pipeline::builder_runs() {
+        let mut mode_tag = if crate::pipeline::builder_runs() {
             "xmem RT".to_owned()
         } else {
             "xmem".to_owned()
         };
+        let (fg_ver, _) = crate::framegen::hud_status();
+        if fg_ver > 0 {
+            mode_tag.push_str(&format!(" +FG{fg_ver}"));
+        } else if crate::framegen::loaded_version() > 0 {
+            mode_tag.push_str(&format!(" FG{}(idle)", crate::framegen::loaded_version()));
+        }
         let upscaler = upscaler();
 
         let bars_start = self.frame_times_ms.len().saturating_sub(GRAPH_BARS);

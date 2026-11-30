@@ -236,6 +236,21 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    // AMD frame generation on the upscaled frames
+    // (`VICTORY_FIDELITYFX_FRAMEGEN=1` analytical 3.x, `4` ML 4.x with title camera).
+    #[cfg(windows)]
+    if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+        && matches!(mode.as_str(), "1" | "4")
+    {
+        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+            Ok(dll) => tracing::info!(
+                dll,
+                mode,
+                "FidelityFX: frame generation on the title's upscaled frames"
+            ),
+            Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
+        }
+    }
     Ok(())
 }
 
@@ -638,6 +653,7 @@ fn record_dispatch(
     dispatch: &mut DispatchUpscale,
     output_size: [u32; 2],
 ) -> u32 {
+    let title = *dispatch;
     let output = dispatch.resources[6].resource.cast::<Object>();
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
@@ -699,6 +715,15 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        #[cfg(windows)]
+        {
+            let frame = frame_inputs(&title, ctx.creation.description.flags);
+            list.frame_generation_inputs(
+                title.resources[1].resource.cast::<Object>().cast_const(),
+                title.resources[2].resource.cast::<Object>().cast_const(),
+                frame,
+            );
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
@@ -712,6 +737,22 @@ fn record_dispatch(
         );
     }
     code
+}
+
+#[cfg(windows)]
+fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
+    let f = |i: usize| f32::from_bits(d.settings[i]);
+    victory_gpu::external::FrameInputs {
+        render: d.render_size,
+        jitter: d.jitter,
+        motion_scale: d.motion_scale,
+        frame_time_ms: f(2),
+        reset: d.settings[4] & 0xff != 0,
+        camera: [f(5), f(6), f(7), f(8)],
+        flags,
+        depth_desc: d.resources[1].description,
+        motion_desc: d.resources[2].description,
+    }
 }
 
 pub(crate) fn module() -> HleModule {
