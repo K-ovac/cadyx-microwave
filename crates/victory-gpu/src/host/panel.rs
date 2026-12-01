@@ -554,9 +554,10 @@ impl Upscaler {
     }
 }
 
-/// From the switches the loader applies: `VICTORY_FSR_4K` (FSR 4 to 4K at its
-/// preset's scale), else the title's own upscaler at `VICTORY_RENDER_SCALE`
-/// (0.5 to 1.0; 2/3 without it, the title's Series X default).
+/// From the switches the loader applies: `VICTORY_FSR_4K` (FSR 4 to the
+/// output size, 4K unless `VICTORY_OUTPUT` is set, at its preset's scale),
+/// else the title's own upscaler at `VICTORY_RENDER_SCALE` (0.5 to 1.0; 2/3
+/// without it, the title's Series X default).
 fn upscaler() -> &'static Upscaler {
     static IT: OnceLock<Upscaler> = OnceLock::new();
     IT.get_or_init(|| {
