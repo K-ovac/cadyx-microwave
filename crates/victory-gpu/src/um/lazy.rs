@@ -493,7 +493,12 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             .take_while(|&i| kind(i) == (touched, seen))
             .count();
         let (base, from) = (at + k * K64, offset + (k * K64) as u64);
-        let protection = if touched { READ_WRITE } else { 0 } | if seen { 0 } else { HIDDEN };
+        let skip_hide = victory_shader::emit::host_bvh()
+            || (std::env::var_os("VICTORY_BVH_HARDWARE").is_none_or(|v| v != "0")
+                && crate::memory::in_place()
+                && super::card_tests_nodes());
+        let protection =
+            if touched { READ_WRITE } else { 0 } | if seen || skip_hide { 0 } else { HIDDEN };
         let shown = super::map(id, from, n * K64, base, protection);
         if shown {
             count(if seen { SEEN_AT_ONCE } else { NOT_SEEN }, n as u64);
@@ -637,7 +642,11 @@ fn make(entry: u64, base: usize) -> bool {
     if !reserve(base) {
         return false;
     }
-    let protection = READ_WRITE | if entry & SEEN == 0 { HIDDEN } else { 0 };
+    let skip_hide = victory_shader::emit::host_bvh()
+        || (std::env::var_os("VICTORY_BVH_HARDWARE").is_none_or(|v| v != "0")
+            && crate::memory::in_place()
+            && super::card_tests_nodes());
+    let protection = READ_WRITE | if entry & SEEN == 0 && !skip_hide { HIDDEN } else { 0 };
     if !um.show_as(memory, (entry >> INDEX) * K64 as u64, K64, base, protection) {
         unsafe {
             mem::VirtualFree(
