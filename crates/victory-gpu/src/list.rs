@@ -2196,10 +2196,17 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         match precise {
             Some(precise) => {
-                with_state(this, |_, state| state.synced(asked.stages()));
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+                let stages = list.filter_stages(asked.stages());
+                if stages == 0 {
+                    return;
+                }
+                with_state(this, |_, state| state.synced(stages));
+                unsafe {
+                    crate::waits::record(precise, &crate::waits::after_kind(stages, asked.writes()))
+                };
             }
             None => {
+                list.clear_all_dirty();
                 with_state(this, |_, state| state.synced(crate::waits::SHADERS));
                 let barrier =
                     unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };

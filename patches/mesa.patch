@@ -1,5 +1,5 @@
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..1f9b641 100644
+index 6abb751..33389c2 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -7920,7 +7920,18 @@ radv_stage_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_s
@@ -37,7 +37,51 @@ index 6abb751..1f9b641 100644
     }
  
     if (src_flags &
-@@ -8088,6 +8103,20 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8003,16 +8018,24 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+ 
+    if (src_flags & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) {
+       flush_bits |= AC_BARRIER_SYNC_AND_INV_CB;
+-      if (!image_is_coherent)
+-         flush_bits |= AC_BARRIER_INV_L2;
++      if (!image_is_coherent) {
++         if (!image && pdev->info.gfx_level >= GFX12 && radv_lazy_l2_writeback())
++            cmd_buffer->state.l2_wb_pending = true;
++         else
++            flush_bits |= AC_BARRIER_INV_L2;
++      }
+       if (has_CB_meta)
+          flush_bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
+    }
+ 
+    if (src_flags & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) {
+       flush_bits |= AC_BARRIER_SYNC_AND_INV_DB;
+-      if (!image_is_coherent)
+-         flush_bits |= AC_BARRIER_INV_L2;
++      if (!image_is_coherent) {
++         if (!image && pdev->info.gfx_level >= GFX12 && radv_lazy_l2_writeback())
++            cmd_buffer->state.l2_wb_pending = true;
++         else
++            flush_bits |= AC_BARRIER_INV_L2;
++      }
+       if (pdev->info.gfx_level < GFX10 && has_DB_meta)
+          flush_bits |= AC_BARRIER_SYNC_AND_INV_DB_META;
+    }
+@@ -8020,8 +8043,12 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+    if (src_flags & VK_ACCESS_2_TRANSFER_WRITE_BIT) {
+       flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB;
+ 
+-      if (!image_is_coherent)
+-         flush_bits |= AC_BARRIER_INV_L2;
++      if (!image_is_coherent) {
++         if (!image && pdev->info.gfx_level >= GFX12 && radv_lazy_l2_writeback())
++            cmd_buffer->state.l2_wb_pending = true;
++         else
++            flush_bits |= AC_BARRIER_INV_L2;
++      }
+       if (has_CB_meta)
+          flush_bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
+       if (pdev->info.gfx_level < GFX10 && has_DB_meta)
+@@ -8088,6 +8115,22 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
  
     dst_flags = vk_expand_dst_access_flags2(dst_stages, dst_flags);
  
@@ -46,7 +90,9 @@ index 6abb751..1f9b641 100644
 +         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
 +         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
 +         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
-+         VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
++         VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
++         VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT | VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT |
++         VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT |
 +         VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
 +         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
 +         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -58,7 +104,7 @@ index 6abb751..1f9b641 100644
     if (image) {
        if (!(image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)) {
           flush_CB = false;
-@@ -8961,6 +8990,9 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8961,6 +9004,9 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
           cmd_buffer->state.flush_bits |= radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                                                 VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, NULL, NULL);
  
@@ -68,7 +114,7 @@ index 6abb751..1f9b641 100644
        /* Since NGG streamout uses GDS, we need to make GDS idle when
         * we leave the IB, otherwise another process might overwrite
         * it while our shaders are busy.
-@@ -16536,6 +16568,9 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16536,6 +16582,9 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
     if (cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2)
        cmd_buffer->state.rb_noncoherent_dirty = false;
  

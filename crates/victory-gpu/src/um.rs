@@ -243,8 +243,15 @@ unsafe impl Sync for Um {}
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
-const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
+
+fn card_kept_for_host() -> u64 {
+    std::env::var("VICTORY_CARD_KEEP_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(10240, |mb| mb.clamp(4096, 16384))
+        << 20
+}
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -510,7 +517,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     Some((
         kind as u32,
         reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .saturating_sub(card_kept_for_host())
             .max(CARD_FOR_TITLE_AT_LEAST),
     ))
 }

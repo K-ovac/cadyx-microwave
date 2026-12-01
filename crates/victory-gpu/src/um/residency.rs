@@ -4,8 +4,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(200);
-const COLD: u8 = 150;
-const NEVER: u64 = 600;
+const COLD: u8 = 50;
+const NEVER: u64 = 60;
 const BUSY: usize = 512;
 const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
@@ -13,14 +13,11 @@ const PROBATION: u8 = 10;
 const WARM: u8 = 2;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
-const RUN: usize = 16;
-/// Default of [`wave`]: a pass every second tick (400 ms). Every fifth
-/// (one a second) left hot pages waiting up to a second for their move.
-const WAVE: u64 = 2;
-/// Default of [`most`]: 512 pages (32 MiB) a pass, some 80 MiB/s with
-/// [`WAVE`]. 128 pages a pass, one pass a second, moved 8 MiB/s against the
-/// 4 GB of the card the title may hold: minutes to follow a scene cut.
-const MOST: usize = 512;
+const RUN: usize = 32;
+/// Default of [`wave`]: every tick (200 ms) so hot and seen pages move quickly.
+const WAVE: u64 = 1;
+/// Default of [`most`]: 1024 pages (64 MiB) per pass (320 MiB/s with [`WAVE`]).
+const MOST: usize = 1024;
 
 /// Ticks between passes that move pages: `VICTORY_PAGE_PASS_MS` (rounded to
 /// whole ticks, 200 ms to 5 s), else [`WAVE`].
@@ -47,7 +44,19 @@ fn most() -> usize {
             .map_or(MOST, |mb| ((mb.clamp(1, 1024) << 20) / K64 as u64) as usize)
     })
 }
-const RETIRES: usize = 48;
+
+/// Maximum pool size in MiB to keep VRAM-eligible even when CPU-written
+/// (`VICTORY_FORCE_VRAM_POOL_MB`, 0..=2048, default 0).
+fn force_vram_max_bytes() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FORCE_VRAM_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.min(2048) << 20)
+    })
+}
+const RETIRES: usize = 96;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
 
@@ -136,6 +145,7 @@ pub(super) fn takes(id: usize, bytes: u64) -> bool {
 }
 
 pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined: bool) {
+    let combined = combined || (force_vram_max_bytes() != 0 && bytes <= force_vram_max_bytes());
     let pages = bytes.div_ceil(K64 as u64) as usize;
     let bytes_of = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Box<[AtomicU8]>>();
     let paged = Arc::new(Paged {
@@ -499,7 +509,7 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
+    let want_seen = ticks.is_multiple_of(wave()) && !pressed && moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
@@ -529,7 +539,7 @@ fn tick(ticks: u64) {
                 }
                 if want_seen
                     && !combined
-                    && seen.len() < MOST
+                    && seen.len() < most()
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
                     && seen_untouched(paged, index)

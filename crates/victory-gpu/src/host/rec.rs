@@ -15,6 +15,13 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// Whether adjacent barriers without intervening commands are coalesced
+/// (`VICTORY_JOIN_BARRIERS=0` disables).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS").is_none_or(|v| v != "0"))
+}
+
 /// Barriers held. Their resources are borrowed: the list's states hold the
 /// textures (`HostList::transition`), and the title's barriers name what
 /// the title keeps alive until the list has run.
@@ -71,16 +78,34 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
-        // (What was held while it was on goes first.)
-        if self.any.load(Relaxed) {
-            self.flush();
+        if !on() {
+            // (What was held while it was on goes first.)
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            // SAFETY: the caller's.
+            unsafe { self.list.ResourceBarrier(barriers) };
+            return;
         }
-        // SAFETY: the caller's.
-        unsafe { self.list.ResourceBarrier(barriers) };
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         // A resource whose state changes again: what is held goes first, so
         // that no call holds two changes of one resource.
+        if barriers
+            .iter()
+            .filter_map(named)
+            .any(|r| held.0.iter().filter_map(named).any(|h| h == r))
+        {
+            // SAFETY: as in `flush`.
+            unsafe { self.list.ResourceBarrier(&held.0) };
+            held.0.clear();
+            STATS[1].fetch_add(1, Relaxed);
+        }
         // SAFETY: a plain copy of the descriptions; nothing is released
         // through them (their pointers are borrowed, `ManuallyDrop`).
+        held.0
+            .extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        STATS[0].fetch_add(1, Relaxed);
+        self.any.store(true, Relaxed);
     }
 
     /// What is held goes to the list, in one call.
@@ -95,6 +120,19 @@ impl Rec {
         unsafe { self.list.ResourceBarrier(&held.0) };
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
+    }
+}
+
+/// The resource a state change or aliasing names (its interface pointer).
+fn named(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
+    // SAFETY: the union's member is the one `Type` says; a pointer read.
+    unsafe {
+        let p: Option<&ID3D12Resource> = match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => b.Anonymous.Transition.pResource.as_ref(),
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => b.Anonymous.Aliasing.pResourceAfter.as_ref(),
+            _ => None,
+        };
+        p.map(|r| windows::core::Interface::as_raw(r) as usize)
     }
 }
 

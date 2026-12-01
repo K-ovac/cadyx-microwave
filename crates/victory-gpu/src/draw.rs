@@ -1809,6 +1809,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        let mut dirty_card_writes = false;
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -1872,14 +1873,34 @@ impl State {
                 let ready = self.memory_ready(list, t, compute, use_);
                 #[cfg(feature = "diagnostics")]
                 BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if uses_card {
-                    let barrier = D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    };
-                    // SAFETY: an open list; global UAV barrier flushes BVH builder writes
-                    // before hardware image_bvh64_intersect_ray reads raw title addresses.
-                    unsafe { l.ResourceBarrier(&[barrier]) };
+                if crate::pipeline::is_builder(self.pipeline as This)
+                    || (writes && t.stores_by_address)
+                {
+                    dirty_card_writes = true;
+                }
+                if uses_card && (!crate::waits::smart_barriers() || list.take_card_dirty()) {
+                    if let Some(precise) = l.precise() {
+                        let barrier = D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                | D3D12_BARRIER_SYNC_VERTEX_SHADING
+                                | D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        };
+                        // SAFETY: an open list; flushes card-memory BVH writes before
+                        // hardware image_bvh64_intersect_ray reads raw title addresses.
+                        unsafe { crate::waits::record(precise, &barrier) };
+                    } else {
+                        let barrier = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        };
+                        // SAFETY: an open list; global UAV barrier flushes BVH builder writes
+                        // before hardware image_bvh64_intersect_ray reads raw title addresses.
+                        unsafe { l.ResourceBarrier(&[barrier]) };
+                    }
                 }
                 match ready {
                     Some(ready) => Some(ready),
@@ -2087,6 +2108,14 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        list.mark_stage(if compute {
+            crate::waits::COMPUTE
+        } else {
+            crate::waits::DRAWS
+        });
+        if dirty_card_writes {
+            list.mark_card_dirty();
+        }
         true
     }
 

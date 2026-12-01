@@ -5,6 +5,13 @@ pub(crate) const COMPUTE: u8 = 1;
 pub(crate) const DRAWS: u8 = 2;
 pub(crate) const SHADERS: u8 = COMPUTE | DRAWS;
 const UNNAMED: u8 = 4;
+const WRITE_BEFORE: u8 = 8;
+
+/// Whether stage- & WAR-aware barrier filtering is enabled (`VICTORY_SMART_BARRIERS=0` disables).
+pub(crate) fn smart_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMART_BARRIERS").is_none_or(|v| v != "0"))
+}
 
 const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
@@ -31,7 +38,7 @@ struct Scope {
 pub(crate) struct Asked(u8);
 
 impl Asked {
-    pub(crate) const ALL: Asked = Asked(SHADERS | UNNAMED);
+    pub(crate) const ALL: Asked = Asked(SHADERS | UNNAMED | WRITE_BEFORE);
 
     pub(crate) unsafe fn of(count: u32, groups: *const u8) -> Asked {
         if groups.is_null() || count > MOST {
@@ -70,7 +77,7 @@ impl Asked {
     }
 
     pub(crate) fn from_word(word: u64) -> Asked {
-        Asked(word as u8 & (SHADERS | UNNAMED))
+        Asked(word as u8 & (SHADERS | UNNAMED | WRITE_BEFORE))
     }
 
     pub(crate) fn stages(self) -> u8 {
@@ -79,6 +86,10 @@ impl Asked {
 
     pub(crate) fn named(self) -> bool {
         self.0 & UNNAMED == 0
+    }
+
+    pub(crate) fn writes(self) -> bool {
+        self.0 & WRITE_BEFORE != 0
     }
 }
 
@@ -106,7 +117,7 @@ fn waited(kind: u32, scope: Scope) -> u8 {
         }
     }
     if scope.sync_before & !(DRAWING | COMPUTING | SHADING) != 0 {
-        return SHADERS | UNNAMED;
+        return SHADERS | UNNAMED | WRITE_BEFORE;
     }
     let mut stages = 0;
     if scope.sync_before & (COMPUTING | SHADING) != 0 {
@@ -114,6 +125,9 @@ fn waited(kind: u32, scope: Scope) -> u8 {
     }
     if scope.sync_before & (DRAWING | SHADING) != 0 {
         stages |= DRAWS;
+    }
+    if stages != 0 && !reads(scope.access_before) {
+        stages |= WRITE_BEFORE;
     }
     stages
 }
@@ -139,6 +153,11 @@ pub(crate) fn precise() -> bool {
 
 #[cfg(windows)]
 pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
+    after_kind(stages, true)
+}
+
+#[cfg(windows)]
+pub(crate) fn after_kind(stages: u8, write_before: bool) -> D3D12_GLOBAL_BARRIER {
     let mut before = 0;
     if stages & COMPUTE != 0 {
         before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
@@ -146,11 +165,22 @@ pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
     if stages & DRAWS != 0 {
         before |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
     }
+    let (access_before, access_after) = if write_before {
+        (
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        )
+    } else {
+        (
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+        )
+    };
     D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC(before),
         SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
     }
 }
 
@@ -274,7 +304,7 @@ pub(crate) fn line(frames: f64) {
                 s.access_before,
                 s.sync_after,
                 s.access_after,
-                waited(*kind, *s)
+                waited(*kind, *s) & SHADERS
             )
         })
         .collect();
@@ -282,4 +312,45 @@ pub(crate) fn line(frames: f64) {
         "the title's barriers per frame, sync/access before>after=stages waited for: {}",
         top.join("; ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn war_read_before_write_omits_write_before_flag() {
+        let war = Scope {
+            sync_before: 0x1000,
+            sync_after: 0x1000,
+            access_before: 0x80, // SHADER_RESOURCE (read-only)
+            access_after: 0x10,  // UNORDERED_ACCESS (write)
+        };
+        let asked_war = Asked(waited(BUFFER, war));
+        assert_eq!(asked_war.stages(), SHADERS);
+        assert!(asked_war.named());
+        assert!(!asked_war.writes());
+        assert_eq!(Asked::from_word(asked_war.word()).writes(), false);
+
+        let raw = Scope {
+            sync_before: 0x1000,
+            sync_after: 0x1000,
+            access_before: 0x10, // UNORDERED_ACCESS (write)
+            access_after: 0x80,  // SHADER_RESOURCE (read)
+        };
+        let asked_raw = Asked(waited(BUFFER, raw));
+        assert_eq!(asked_raw.stages(), SHADERS);
+        assert!(asked_raw.writes());
+        assert!(Asked::from_word(asked_raw.word()).writes());
+
+        let waw = Scope {
+            sync_before: 0x1000,
+            sync_after: 0x1000,
+            access_before: 0x10,
+            access_after: 0x10,
+        };
+        let asked_waw = Asked(waited(BUFFER, waw));
+        assert_eq!(asked_waw.stages(), SHADERS);
+        assert!(asked_waw.writes());
+    }
 }

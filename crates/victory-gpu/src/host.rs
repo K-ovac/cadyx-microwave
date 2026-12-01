@@ -1150,6 +1150,8 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
+    card_dirty: std::sync::atomic::AtomicBool,
+    dirty_stages: std::sync::atomic::AtomicU8,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -2269,9 +2271,17 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled: their dynamic
-/// descriptor slots, upload memory and scratch chunks are held until then, and
-/// a frame's lists held all at once ran the slots out before (run 45).
-const LATE_MOST: usize = 256;
+/// descriptor slots, upload memory and scratch chunks are held until then.
+/// Tunable via `VICTORY_LATE_MOST` (64..=2048, default 512).
+fn late_most() -> usize {
+    static ON: OnceLock<usize> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_LATE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(512, |n| n.clamp(64, 2048))
+    })
+}
 
 struct PlacedFlight {
     number: u64,
@@ -2995,7 +3005,7 @@ fn late_threads() {
             fail(format_args!("no thread to reset the lists of submissions sent ahead: {e}"));
         }
         tracing::info!(
-            most = LATE_MOST,
+            most = late_most(),
             "submissions are sent to the card without a wait for each, and landed by a thread of its own"
         );
     });
@@ -3136,7 +3146,7 @@ fn late_line(frames: f64) {
         ms[WHY_READ],
         waits[WHY_RUN],
         ms[WHY_RUN],
-        LATE_MOST,
+        late_most(),
         waits[WHY_MOST],
         ms[WHY_MOST],
         waits[WHY_FENCE],
@@ -3538,6 +3548,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
+                card_dirty: std::sync::atomic::AtomicBool::new(true),
+                dirty_stages: std::sync::atomic::AtomicU8::new(crate::waits::SHADERS),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -3853,15 +3865,16 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         if sizes {
             self.settle(WHY_READ);
         } else if most {
+            let cap = late_most();
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < cap);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -4608,6 +4621,9 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
+        self.card_dirty.store(true, Ordering::Relaxed);
+        self.dirty_stages
+            .store(crate::waits::SHADERS, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             self.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -4671,6 +4687,38 @@ impl HostList {
             crate::copystat::C::ResetNs,
             started.elapsed().as_nanos() as u64,
         );
+    }
+
+    pub(crate) fn mark_stage(&self, stage: u8) {
+        self.dirty_stages.fetch_or(stage, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark_card_dirty(&self) {
+        self.card_dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_card_dirty(&self) -> bool {
+        self.card_dirty.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn filter_stages(&self, asked: u8) -> u8 {
+        if !crate::waits::smart_barriers() {
+            return asked;
+        }
+        let dirty = self.dirty_stages.load(Ordering::Relaxed);
+        let needed = asked & dirty;
+        if needed != 0 {
+            self.dirty_stages.fetch_and(!needed, Ordering::Relaxed);
+            if needed & crate::waits::COMPUTE != 0 {
+                self.card_dirty.store(false, Ordering::Relaxed);
+            }
+        }
+        needed
+    }
+
+    pub(crate) fn clear_all_dirty(&self) {
+        self.dirty_stages.store(0, Ordering::Relaxed);
+        self.card_dirty.store(false, Ordering::Relaxed);
     }
 
     /// Something changed in this list that bringing a draw's textures and
