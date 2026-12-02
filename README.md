@@ -44,30 +44,31 @@ Running `./run.sh warm` pre-builds all native pipelines on disk before playing (
 
 Settings can be placed in `run.conf` or passed on the command line after the mode (`./run.sh play VAR=value ...`):
 
-| Setting | Effect |
-|---------|--------|
-| `CONSOLE=series-s` | Series S profile (default: `series-x`) |
-| `PROTON=/path/to/proton` | Use a specific Proton directory instead of auto-detecting |
-| `USE_SYSTEM_WINE=1` | Use system `wine` instead of Proton |
-| `VICTORY_OUTPUT=2560x1440` | Output size: `1280x720`, `1664x936`, `1920x1080`, `2560x1440`, or `3840x2160` (`2560x1440` default; `3840x2160` with FSR 4 unless set) |
-| `VICTORY_FULLSCREEN=1` | Borderless full screen (`VICTORY_FULLSCREEN_RES=WxH` overrides size) |
-| `VICTORY_FSR_4K=quality` | FSR 4 upscaling (`quality`, `balanced`, `performance`) to `VICTORY_OUTPUT` after `./setup.sh fsr4` |
-| `VICTORY_FIDELITYFX_FRAMEGEN=4` | Native FidelityFX Frame Generation (`4` = FSR 4.0.2 ML on RDNA 4, `3` = FSR 3.1.6, `1` = auto) |
-| `VICTORY_FRAMEGEN_HUDLESS=1` | Keep HUD out of generated frames (`VICTORY_FRAMEGEN_AHEAD=1`, `MLFG_UPGRADE=1` recommended with `=4`) |
-| `VICTORY_BVH_BUILDER=0` | Disable ray tracing |
-| `VICTORY_BVH_HARDWARE=0` | Ray tracing without the GPU's hardware BVH64 node test (default: enabled) |
-| `VICTORY_CARD_KEEP_MB=10240` | Host VRAM reserve in MiB (`4096..=16384`, default `10240` -> ~6 GiB paged title VRAM on 16 GiB GPUs) |
-| `VICTORY_PAGE_PASS_MS=200` | Unified-memory page residency pass interval in ms (`200..=5000`, default `200`) |
-| `VICTORY_PAGE_MOVE_MB=64` | Page migration budget per pass in MiB (`1..=1024`, default `64`) |
-| `VICTORY_LATE_MOST=512` | Max in-flight host command lists before settling (`64..=2048`, default `512`) |
-| `VICTORY_SMART_BARRIERS=0` | Disable WAR/stage-aware barrier filtering (default: enabled) |
-| `VICTORY_JOIN_BARRIERS=0` | Disable adjacent barrier coalescing (default: enabled) |
-| `RADV_LAZY_L2_WRITEBACK=0` | Disable patched RADV GFX1201 lazy L2 writeback fast-path (default: enabled) |
-| `VICTORY_QUAD_GUARD=1` | Optional pixel quad guard (`1` = DPP, `2` = DPP+Swizzle) for glass/lantern flashes |
-| `VICTORY_POOL_MOVE=1` | Optional texture pool defragmentation (off by default; adds copy overhead during gameplay) |
-| `VICTORY_PAGES=0` | Disable unified-memory page migration (title memory stays where allocated) |
-| `VICTORY_SKIP_BINK=1` | Skip intro Bink movies (`all` also skips looping menu backgrounds) |
-| `MUTE=1` | Mute audio |
+| Setting                         | Effect                                                                                                                                 |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `CONSOLE=series-s`              | Series S profile (default: `series-x`)                                                                                                 |
+| `PROTON=/path/to/proton`        | Use a specific Proton directory instead of auto-detecting                                                                              |
+| `USE_SYSTEM_WINE=1`             | Use system `wine` instead of Proton                                                                                                    |
+| `VICTORY_OUTPUT=2560x1440`      | Output size: `1280x720`, `1664x936`, `1920x1080`, `2560x1440`, or `3840x2160` (`2560x1440` default; `3840x2160` with FSR 4 unless set) |
+| `VICTORY_FULLSCREEN=1`          | Borderless full screen (`VICTORY_FULLSCREEN_RES=WxH` overrides size)                                                                   |
+| `VICTORY_FSR_4K=quality`        | FSR 4 upscaling (`quality`, `balanced`, `performance`) to `VICTORY_OUTPUT` after `./setup.sh fsr4`                                     |
+| `VICTORY_FIDELITYFX_FRAMEGEN=4` | Native FidelityFX Frame Generation (`4` = FSR 4.0.2 ML on RDNA 4, `3` = FSR 3.1.6, `1` = auto)                                         |
+| `VICTORY_FRAMEGEN_HUDLESS=1`    | Keep HUD out of generated frames (`VICTORY_FRAMEGEN_AHEAD=1`, `MLFG_UPGRADE=1` recommended with `=4`)                                  |
+| `VICTORY_BVH_BUILDER=0`         | Disable ray tracing                                                                                                                    |
+| `VICTORY_BVH_HARDWARE=0`        | Ray tracing without the GPU's hardware BVH64 node test (default: enabled)                                                              |
+| `VICTORY_CARD_KEEP_MB=10240`    | Host VRAM reserve in MiB (`4096..=16384`, default `10240` -> ~6 GiB paged title VRAM on 16 GiB GPUs)                                   |
+| `VICTORY_PAGE_PASS_MS=200`      | Unified-memory page residency pass interval in ms (`200..=5000`, default `200`)                                                        |
+| `VICTORY_PAGE_MOVE_MB=64`       | Page migration budget per pass in MiB (`1..=1024`, default `64`)                                                                       |
+| `VICTORY_LATE_MOST=512`         | Max in-flight host command lists before settling (`64..=2048`, default `512`)                                                          |
+| `VICTORY_SMART_BARRIERS=0`      | Disable WAR/stage-aware barrier filtering (default: enabled)                                                                           |
+| `VICTORY_JOIN_BARRIERS=0`       | Disable adjacent barrier coalescing (default: enabled)                                                                                 |
+| `RADV_LAZY_L2_WRITEBACK=0`      | Disable patched RADV GFX1201 lazy L2 writeback fast-path (default: enabled)                                                            |
+| `VICTORY_QUAD_GUARD=1`          | Optional pixel quad guard (`1` = DPP, `2` = DPP+Swizzle) for glass/lantern flashes                                                     |
+| `VICTORY_POOL_MOVE=1`           | Optional texture pool defragmentation (off by default; adds copy overhead during gameplay)                                             |
+| `VICTORY_PAGES=0`               | Disable unified-memory page migration (title memory stays where allocated)                                                             |
+| `VICTORY_SKIP_BINK=1`           | Skip intro Bink movies (`all` also skips looping menu backgrounds)                                                                     |
+| `MUTE=1`                        | Mute audio                                                                                                                             |
+| VICTORY_FG_OVERLAY=0            | Hides frame gen Fps                                                                                                                    |
 
 ## Patches
 

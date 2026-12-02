@@ -620,6 +620,7 @@ impl Counters {
 struct Snapshot {
     fps: f64,
     ms: f64,
+    fg: Option<crate::framegen::Generation>,
     low_1pct_fps: f64,
     worst_ms: f64,
     hitches_10s: usize,
@@ -956,7 +957,26 @@ impl GdiSurface {
         );
 
         let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
-        self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
+        let used = self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
+        // With frame generation the presented FPS follows; the badge moves
+        // right past it so the second value is never cut off.
+        let mut badge_x = BADGE_X;
+        if let Some(g) = s.fg {
+            let extra = if g.measured {
+                format!("  ={:5.1} FPS", g.presented_fps)
+            } else {
+                format!("  ~{:5.1} FPS", g.presented_fps)
+            };
+            let extra_used = self.text(
+                self.font_head,
+                9 + used,
+                6,
+                self.wide - used - 18,
+                &extra,
+                fps_col(g.presented_fps),
+            );
+            badge_x = badge_x.max(9 + used + extra_used + 12);
+        }
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
         let sizes = |upscaler: &str| {
@@ -968,11 +988,12 @@ impl GdiSurface {
                 format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
             }
         };
+        let fg_state = if crate::framegen::hud_status().0 > 0 { "FG:ON" } else { "FG:OFF" };
         let badge = if compact {
-            format!("{} | FG:OFF", sizes(s.upscaler.short))
+            format!("{} | {fg_state}", sizes(s.upscaler.short))
         } else {
             format!(
-                "VIctory {} | {} | {} | FG:OFF",
+                "VIctory {} | {} | {} | {fg_state}",
                 env!("VICTORY_BUILD"),
                 s.mode_tag,
                 sizes(s.upscaler.name)
@@ -980,9 +1001,9 @@ impl GdiSurface {
         };
         self.text(
             self.font_bold,
-            BADGE_X,
+            badge_x,
             7,
-            self.wide - BADGE_X - 9,
+            self.wide - badge_x - 9,
             &badge,
             COL_CYAN,
         );
@@ -1697,6 +1718,11 @@ impl Panel {
             mode_tag.push_str(&format!(" FG{}(idle)", crate::framegen::loaded_version()));
         }
         let upscaler = upscaler();
+        let fg = if fg_ver > 0 && crate::framegen::fg_overlay_enabled() {
+            crate::framegen::rate()
+        } else {
+            None
+        };
 
         let bars_start = self.frame_times_ms.len().saturating_sub(GRAPH_BARS);
         let bars_ms: Vec<f32> = self
@@ -1710,6 +1736,7 @@ impl Panel {
         self.snapshot = Some(Snapshot {
             fps,
             ms,
+            fg,
             low_1pct_fps,
             worst_ms: self.worst.max(ms),
             hitches_10s: self.hitches.len(),

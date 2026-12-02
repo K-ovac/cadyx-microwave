@@ -270,6 +270,39 @@ pub(crate) fn loaded_version() -> u8 {
     }
 }
 
+/// The presented frame rate from the swap chain's count over `seconds`, if
+/// it is plausible for `real` frames: at least as many, at most four times
+/// as many.
+fn presented_rate(before: u32, after: u32, real: u32, seconds: f64) -> Option<f64> {
+    let shown = after.wrapping_sub(before);
+    (seconds > 0.0 && real > 0 && shown >= real && shown <= real * 4)
+        .then(|| f64::from(shown) / seconds)
+}
+
+/// Frame generation's rates over the last second, for the F3 overlay.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Generation {
+    /// Frames the swap chain presented, real and generated.
+    pub(crate) presented_fps: f64,
+    /// `presented_fps` is the swap chain's own count, not an estimate.
+    pub(crate) measured: bool,
+}
+
+/// The latest measured frame generation rates, while it doubles frames.
+static RATE: Mutex<Option<Generation>> = Mutex::new(None);
+
+/// The latest frame generation rates for the F3 overlay.
+pub(crate) fn rate() -> Option<Generation> {
+    *RATE.lock().unwrap()
+}
+
+/// Whether the overlay shows the frame generation `display_fps`
+/// (`VICTORY_FG_OVERLAY=0` hides it for A/B comparison).
+pub(crate) fn fg_overlay_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_OVERLAY").is_none_or(|v| v != "0"))
+}
+
 /// Enumerates all available `(id, version_name)` providers for `effect`.
 fn list_providers(query: CallFn, effect: u64, device: *mut c_void) -> Vec<(u64, String)> {
     let mut count = 0;
@@ -537,6 +570,9 @@ pub(crate) struct Presentation {
     logged: bool,
     last_logged_gen: u64,
     first_gen_at: Option<std::time::Instant>,
+    rate_since: Option<std::time::Instant>,
+    rate_real: u64,
+    rate_presents: u32,
     missing_camera_warning: camera::MissingCameraWarning,
     hudless_ring: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
     hudless_size: [u32; 2],
@@ -644,6 +680,9 @@ impl Presentation {
                 logged: false,
                 last_logged_gen: 0,
                 first_gen_at: None,
+                rate_since: None,
+                rate_real: 0,
+                rate_presents: 0,
                 missing_camera_warning: camera::MissingCameraWarning::default(),
                 hudless_ring: Vec::new(),
                 hudless_size: [0, 0],
@@ -761,6 +800,9 @@ impl Presentation {
     /// Frame generation off for the coming presents (another size, or no
     /// upscaled frame): waits for the proxy's queued frames.
     pub(crate) fn disable(&mut self, chain: &IDXGISwapChain3) {
+        // The last measured rates are stale once frame generation is off.
+        *RATE.lock().unwrap() = None;
+        self.rate_since = None;
         if !self.armed {
             return;
         }
@@ -931,6 +973,9 @@ impl Presentation {
         self.logged = false;
         self.last_logged_gen = 0;
         self.first_gen_at = None;
+        self.rate_since = None;
+        self.rate_real = 0;
+        self.rate_presents = 0;
         let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
         // SAFETY: the proxy swap chain is live; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
@@ -973,6 +1018,26 @@ impl Presentation {
             let generated = g.generated.load(Ordering::Relaxed);
             if generated >= 1 && self.first_gen_at.is_none() {
                 self.first_gen_at = Some(std::time::Instant::now());
+            }
+            if generated >= 1 {
+                // The overlay's frame generation rates, once a second.
+                let now = std::time::Instant::now();
+                let since = self.rate_since.get_or_insert(now);
+                let seconds = now.duration_since(*since).as_secs_f64();
+                if seconds >= 1.0 {
+                    // SAFETY: a live proxy swap chain with completed presents.
+                    let present_count = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
+                    let real = self.next_id.saturating_sub(self.rate_real) as u32;
+                    let measured = presented_rate(self.rate_presents, present_count, real, seconds);
+                    let real_fps = f64::from(real) / seconds;
+                    *RATE.lock().unwrap() = Some(Generation {
+                        presented_fps: measured.unwrap_or(real_fps),
+                        measured: measured.is_some(),
+                    });
+                    *since = now;
+                    self.rate_real = self.next_id;
+                    self.rate_presents = present_count;
+                }
             }
             if !self.logged && self.continuous >= 2 && generated >= 3 {
                 let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
