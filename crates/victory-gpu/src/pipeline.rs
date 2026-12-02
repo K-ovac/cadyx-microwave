@@ -69,6 +69,10 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Its part in the title's UI composite, before which frame generation
+    /// takes the HUD-less picture (`crate::framegen::ui_part`).
+    #[cfg(windows)]
+    pub(crate) ui_part: Option<crate::framegen::UiPart>,
     #[cfg(windows)]
     pub(crate) bake: bool,
     #[cfg(windows)]
@@ -134,6 +138,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on()
                     .then(|| crate::lightprobe::role(bytes))
                     .flatten(),
+                #[cfg(windows)]
+                ui_part: crate::framegen::ui_part(stage, bytes),
                 #[cfg(windows)]
                 bake: stage == "pixel"
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),

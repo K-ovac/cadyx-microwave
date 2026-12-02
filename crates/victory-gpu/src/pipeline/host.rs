@@ -529,6 +529,9 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Its stages are the title's UI composite: frame generation takes the
+    /// HUD-less picture before its first draw.
+    pub(crate) is_ui_composite: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -741,6 +744,12 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let is_ui_composite = bound
+            .iter()
+            .any(|s| s.shader.ui_part == Some(crate::framegen::UiPart::Vertex))
+            && bound
+                .iter()
+                .any(|s| s.shader.ui_part == Some(crate::framegen::UiPart::Pixel));
         let (root, root_blob) =
             match root_signature(&host.device, &params, &samplers, compute.is_some()) {
                 Ok(root) => root,
@@ -801,6 +810,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                is_ui_composite,
                 state: String::new(),
             });
         }
@@ -864,6 +874,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                is_ui_composite,
                 state: String::new(),
             });
         }
@@ -993,6 +1004,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            is_ui_composite,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

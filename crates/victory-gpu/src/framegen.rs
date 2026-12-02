@@ -21,7 +21,7 @@
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -32,7 +32,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::Interface;
 
@@ -551,8 +553,236 @@ fn hudless_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v != "0"))
 }
 
+/// A program of the title's UI composite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiPart {
+    Vertex,
+    Pixel,
+}
+
+/// The UI composite's programs, by the names in their containers. The title
+/// lays its Scaleform UI over the finished picture with one triangle over
+/// the screen of these two (capture-1, lists 332-337).
+const UI_COMPOSITE: [(&str, &[u8], UiPart); 2] = [
+    ("vertex", b"sga_dr_vs_pos_color_tex", UiPart::Vertex),
+    ("pixel", b"default_ps_tex", UiPart::Pixel),
+];
+
+fn ui_part_of(stage: &str, container: &[u8]) -> Option<UiPart> {
+    UI_COMPOSITE
+        .iter()
+        .find(|(s, name, _)| *s == stage && container.windows(name.len()).any(|w| w == *name))
+        .map(|(.., part)| *part)
+}
+
+/// Its part in the title's UI composite, for a shader of `stage` (none
+/// without the HUD-less picture).
+pub(crate) fn ui_part(stage: &str, container: &[u8]) -> Option<UiPart> {
+    hudless_enabled().then(|| ui_part_of(stage, container)).flatten()
+}
+
+/// The title's presented picture: width and height, and format (from the
+/// presenter, each present).
+static PICTURE: AtomicU64 = AtomicU64::new(0);
+static PICTURE_FORMAT: AtomicI32 = AtomicI32::new(0);
+
+/// The presented picture's size and format, for the UI composite the next
+/// frame draws into it.
+pub(crate) fn presented_picture(size: (u32, u32), format: DXGI_FORMAT) {
+    PICTURE.store((u64::from(size.0) << 32) | u64::from(size.1), Ordering::Relaxed);
+    PICTURE_FORMAT.store(format.0, Ordering::Relaxed);
+}
+
+/// Formats one swap chain format is copied from (as the presenter's).
+fn family(format: i32) -> Option<u8> {
+    Some(match format {
+        27..=32 => 1,
+        87 | 90 | 91 => 2,
+        23..=25 => 3,
+        9..=14 => 4,
+        _ => return None,
+    })
+}
+
+/// Whether a target of `size` and `format` is the presented picture's.
+fn is_picture(size: (u32, u32), format: i32, picture: u64, picture_format: i32) -> bool {
+    let (w, h) = ((picture >> 32) as u32, picture as u32);
+    w != 0 && size == (w, h) && family(format).is_some() && family(format) == family(picture_format)
+}
+
 /// Number of dedicated HUD-less ring slots (covers triple-buffered in-flight presents).
 const HUDLESS_SLOTS: usize = 3;
+
+/// The title's HUD-less copies, recorded on the title's list right before
+/// its UI composite ([`capture_hudless`]) and read by the presenter for the
+/// present that follows ([`take_hudless`]). A ring of display-size RGBA8
+/// textures, so a copy stays valid until its frame's generated frames have
+/// been presented even when the title records ahead of what is shown.
+struct Hudless {
+    /// The ring of copies at the presented picture's size, with the state
+    /// each was left in (for the next list that records into it).
+    slots: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    size: [u32; 2],
+    /// The next slot to record into.
+    slot: usize,
+    /// A capture was recorded since the presenter last took one.
+    pending: bool,
+}
+
+static HUDLESS: Mutex<Hudless> = Mutex::new(Hudless {
+    slots: Vec::new(),
+    size: [0, 0],
+    slot: 0,
+    pending: false,
+});
+
+/// A display-size RGBA8 texture for a HUD-less ring slot, in `COMMON`.
+fn hudless_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed RGBA8 texture on the DEFAULT heap.
+    let ok = unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+    };
+    ok.ok().and(res)
+}
+
+/// Before the title's UI composite draw on `list`, whose first target is
+/// `target` (host texture `texture`): copies it, once a frame, into the
+/// HUD-less ring, if it is the presented picture and frame generation is on.
+/// The copy is recorded on the title's own list, so it holds the finished
+/// scene exactly as it is before the UI is laid over it. The presenter reads
+/// it ([`take_hudless`]) for the generated frames.
+pub(crate) fn capture_hudless(
+    list: &HostList,
+    target: crate::object::This,
+    texture: &ID3D12Resource,
+) {
+    if !enabled() || !hudless_enabled() {
+        return;
+    }
+    // SAFETY: a plain query of a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let size = (desc.Width as u32, desc.Height);
+    // (A copy of the whole texture: one level, one layer, one sample, as ours.)
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1;
+    if !plain
+        || !is_picture(
+            size,
+            desc.Format.0,
+            PICTURE.load(Ordering::Relaxed),
+            PICTURE_FORMAT.load(Ordering::Relaxed),
+        )
+    {
+        return;
+    }
+    // (The first of a list: the title has one composite a frame.)
+    const HUDLESS_COPY: usize = usize::MAX - 0x4a;
+    if !list.first_use(HUDLESS_COPY) {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut hudless = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if hudless.slots.is_empty() || hudless.size != [size.0, size.1] {
+        for (old, _) in hudless.slots.drain(..) {
+            crate::host::retire_resource(old);
+        }
+        let mut ring = Vec::with_capacity(HUDLESS_SLOTS);
+        for _ in 0..HUDLESS_SLOTS {
+            let Some(tex) = hudless_texture(&host.device, [size.0, size.1]) else {
+                for (old, _) in ring {
+                    crate::host::retire_resource(old);
+                }
+                tracing::warn!(
+                    ?size,
+                    "FidelityFX frame generation: could not allocate the HUD-less ring; continuing without HUD-less"
+                );
+                return;
+            };
+            ring.push((tex, D3D12_RESOURCE_STATE_COMMON));
+        }
+        hudless.slots = ring;
+        hudless.size = [size.0, size.1];
+        hudless.slot = 0;
+    }
+    let slot = hudless.slot;
+    hudless.slot = (hudless.slot + 1) % hudless.slots.len();
+    let (dst, dst_state) = &mut hudless.slots[slot];
+    // The title's target is read as a copy source, then goes back to being
+    // drawn into (its states as the list tracks them).
+    const COPY_SOURCE: u32 = 0x800;
+    const RENDER_TARGET: u32 = 0x4;
+    crate::list::ensure_state(list, target, COPY_SOURCE);
+    list.keep(dst);
+    // SAFETY: an open list; the title's target is in the copy state, ours
+    // in the common state between uses.
+    unsafe {
+        let l = &list.list;
+        let mut pre = Vec::with_capacity(2);
+        if *dst_state != D3D12_RESOURCE_STATE_COPY_DEST {
+            pre.push(crate::host::transition(
+                dst,
+                *dst_state,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ));
+        }
+        if !pre.is_empty() {
+            l.ResourceBarrier(&pre);
+        }
+        l.CopyResource(&*dst, texture);
+        l.ResourceBarrier(&[crate::host::transition(
+            dst,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+    *dst_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    crate::list::ensure_state(list, target, RENDER_TARGET);
+    hudless.pending = true;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            ?size,
+            format = desc.Format.0,
+            "FidelityFX frame generation: the picture is copied before the title's UI composite (HUD-less)"
+        );
+    });
+}
+
+/// The HUD-less copy the title's list recorded before its UI composite since
+/// the last present, if any: the presenter gives it to FFX for the generated
+/// frames. None when no copy was taken (a menu, another composite, or a
+/// two-plane present whose base plane is already HUD-less).
+pub(crate) fn take_hudless() -> Option<ID3D12Resource> {
+    let mut hudless = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if !hudless.pending || hudless.slots.is_empty() {
+        return None;
+    }
+    hudless.pending = false;
+    // The last slot a capture was recorded into.
+    let last = hudless.slot.checked_sub(1).unwrap_or(hudless.slots.len() - 1);
+    hudless.slots.get(last).map(|(tex, _)| tex.clone())
+}
 
 /// Frame generation for one presenter: the proxy swap chain's context and
 /// the generator for the current sizes.

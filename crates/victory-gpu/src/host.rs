@@ -7630,6 +7630,7 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        crate::framegen::presented_picture((width, height), desc.Format);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -7885,8 +7886,12 @@ impl Host {
             // and HUD-less base scene in this list, before Present inserts frames.
             let generated = match &mut p.framegen {
                 Some(fg) => {
-                    let hudless =
-                        fg.capture_hudless(&self.device, copy, texture, state, [width, height]);
+                    // The copy taken on the title's list before its UI
+                    // composite, if one was recorded; otherwise (a two-plane
+                    // present) the base scene plane copied here.
+                    let hudless = crate::framegen::take_hudless().or_else(|| {
+                        fg.capture_hudless(&self.device, copy, texture, state, [width, height])
+                    });
                     fg.prepare(
                         &p.swap_chain,
                         &self.device,

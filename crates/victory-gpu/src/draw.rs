@@ -5064,6 +5064,22 @@ impl State {
         crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
     }
 
+    /// Before a draw of the title's UI composite (both its programs, its
+    /// first target the presented picture's): frame generation takes the
+    /// picture as it is, without the UI
+    /// (`crate::framegen::capture_hudless`).
+    fn before_ui_composite(&self, list: &HostList, p: &HostPipeline) {
+        if !p.is_ui_composite {
+            return;
+        }
+        let Some(&target) = self.targets.first() else {
+            return;
+        };
+        if let Some(texture) = crate::resource::host_resource(target as This) {
+            crate::framegen::capture_hudless(list, target as This, texture);
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -5106,6 +5122,7 @@ impl State {
                 && let Some(p) = bound_p
             {
                 self.record_framegen_camera(list, p);
+                self.before_ui_composite(list, p);
             }
             unsafe {
                 list.list
