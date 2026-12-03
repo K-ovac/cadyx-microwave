@@ -906,6 +906,40 @@ struct Waiting {
     away: u64,
 }
 
+impl Waiting {
+    /// For the census: 1 uploaded in part, 2 waiting for a look again
+    /// after a whole upload, 3 its memory was away at the last look, 0 none.
+    fn kind(&self) -> usize {
+        if self.mapped > 0 {
+            1
+        } else if self.looks == 1 && self.checked.2 != 0 {
+            2
+        } else if self.looks > 0 {
+            3
+        } else {
+            0
+        }
+    }
+}
+
+/// Puts `w` of slot `index` into a [`TextureQueue`]'s `by_due` and `kinds`
+/// (`add`), or takes it out.
+fn index_waiting(
+    by_due: &mut std::collections::BTreeSet<(u64, u32)>,
+    kinds: &mut [u64; 4],
+    index: u32,
+    w: &Waiting,
+    add: bool,
+) {
+    if add {
+        by_due.insert((w.due, index));
+        kinds[w.kind()] += 1;
+    } else {
+        by_due.remove(&(w.due, index));
+        kinds[w.kind()] -= 1;
+    }
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -924,6 +958,13 @@ pub(crate) struct TextureQueue {
     /// Which slots are in `slots`, for those who only want one out
     /// ([`Queued`]).
     queued: std::sync::Arc<Queued>,
+    /// Every slot of `slots` by the frame it is due from: the pass takes
+    /// the due ones from the front ([`TextureQueue::all_due`]). Walking all
+    /// of `slots` for them took 1.9 ms a frame on the pass's thread with the
+    /// queue locked (27,000 slots waiting, some 150 of them due).
+    by_due: std::collections::BTreeSet<(u64, u32)>,
+    /// Slots of `slots` of each [`Waiting::kind`], for the census.
+    kinds: [u64; 4],
 }
 
 /// A bit for each slot of a heap's [`TextureQueue`], changed under its lock
@@ -987,8 +1028,11 @@ impl TextureQueue {
 
     fn insert(&mut self, index: u32, waiting: Waiting) {
         self.forget_hold(index);
-        let old = self.slots.insert(index, waiting);
-        if old.is_none() {
+        if let Some(old) = self.slots.get(&index) {
+            index_waiting(&mut self.by_due, &mut self.kinds, index, old, false);
+        }
+        index_waiting(&mut self.by_due, &mut self.kinds, index, &waiting, true);
+        if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
         }
     }
@@ -997,7 +1041,8 @@ impl TextureQueue {
         self.forget_hold(index);
         let old = self.slots.remove(&index);
         let was = old.is_some();
-        if was {
+        if let Some(old) = old {
+            index_waiting(&mut self.by_due, &mut self.kinds, index, &old, false);
             self.queued.set(index, false);
         }
         was
@@ -1058,8 +1103,16 @@ impl TextureQueue {
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+        for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
+            let Some(w) = self.slots.get(&index) else {
+                continue;
+            };
+            let fresh = usize::from(w.looks == 0 && w.mapped == 0);
+            due[fresh].push((w.written, index, w.write));
+        }
+        // In slot order, as a walk of `slots` gives them.
+        for d in &mut due {
+            d.sort_unstable_by_key(|v| v.1);
         }
         due
     }
@@ -1101,7 +1154,9 @@ impl TextureQueue {
         let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
             return false;
         };
+        index_waiting(&mut self.by_due, &mut self.kinds, index, w, false);
         edit(w);
+        index_waiting(&mut self.by_due, &mut self.kinds, index, w, true);
         true
     }
 
@@ -1256,19 +1311,16 @@ impl TextureQueue {
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
+        let (mut count, mut oldest) = (0, 0);
+        for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
+            let Some(w) = self.slots.get(&index) else {
+                continue;
+            };
+            count += 1;
+            oldest = oldest.max(frame.saturating_sub(w.written));
         }
-        c
+        let [_, partly, rechecks, away] = self.kinds;
+        [self.slots.len() as u64, count, away + rechecks, partly, oldest]
     }
 }
 
@@ -5813,6 +5865,90 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    /// [`TextureQueue::all_due`] and [`TextureQueue::census`] as a walk of
+    /// every slot.
+    fn due_and_census_by_walking(q: &TextureQueue, frame: u64) -> (Due, [u64; 5]) {
+        let mut due = Due::default();
+        let (mut count, mut away, mut partly) = (0, 0, 0);
+        let mut oldest = 0;
+        for (&index, w) in &q.slots {
+            if w.mapped > 0 {
+                partly += 1;
+            } else if w.looks > 0 {
+                away += 1;
+            }
+            if w.due <= frame {
+                count += 1;
+                oldest = oldest.max(frame.saturating_sub(w.written));
+                let fresh = usize::from(w.looks == 0 && w.mapped == 0);
+                due[fresh].push((w.written, index, w.write));
+            }
+        }
+        let slots = q.slots.len() as u64;
+        (due, [slots, count, away, partly, oldest])
+    }
+
+    #[test]
+    fn the_due_index_matches_a_walk_of_every_slot() {
+        let mut q = TextureQueue::default();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for frame in 1..4000u64 {
+            for _ in 0..4 {
+                let index = next(300) as u32;
+                let write = q.slots.get(&index).map_or(0, |w| w.write);
+                match next(12) {
+                    0 | 1 => q.written(index, frame, frame + next(3), next(4) == 0),
+                    2 => q.later(index, write, frame, 1 + next(64)),
+                    3 => q.hold(index, write),
+                    4 if next(20) == 0 => _ = q.room(frame),
+                    5 => q.wake(frame, next(2) == 0, &[(index, write + next(2))]),
+                    6 => q.partly(index, write, frame + next(8), 1 + next(4096)),
+                    7 => q.recheck(
+                        index,
+                        write,
+                        frame + next(40),
+                        (4096, 4096),
+                        next(3),
+                        next(3) as u8,
+                        frame,
+                        None,
+                    ),
+                    8 => q.changed(index, frame, frame + next(5)),
+                    9 => q.done(index, write),
+                    10 => q.remove(index),
+                    _ => {}
+                }
+            }
+            let at = frame + next(3);
+            assert_eq!(
+                q.all_due(at),
+                due_and_census_by_walking(&q, at).0,
+                "frame {frame}"
+            );
+            assert_eq!(
+                q.census(at),
+                due_and_census_by_walking(&q, at).1,
+                "frame {frame}"
+            );
+            assert_eq!(q.by_due.len(), q.slots.len());
+            assert_eq!(q.kinds.iter().sum::<u64>(), q.slots.len() as u64);
+        }
+        assert_eq!(
+            q.all_due(u64::MAX),
+            due_and_census_by_walking(&q, u64::MAX).0
+        );
+        assert_eq!(
+            q.census(u64::MAX),
+            due_and_census_by_walking(&q, u64::MAX).1
+        );
     }
 
     /// Slots held back for lack of room on the card are not handed out
