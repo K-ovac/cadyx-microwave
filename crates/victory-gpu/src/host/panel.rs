@@ -1962,6 +1962,7 @@ mod tests {
         Snapshot {
             fps: if stress { 9.4 } else { 7.8 },
             ms: if stress { 106.7 } else { 128.4 },
+            fg: None,
             low_1pct_fps: if stress { 4.1 } else { 8.3 },
             worst_ms: if stress { 1250.3 } else { 238.5 },
             hitches_10s: if stress { 120 } else { 15 },
