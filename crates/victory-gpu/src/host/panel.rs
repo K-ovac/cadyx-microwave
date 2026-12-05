@@ -956,26 +956,31 @@ impl GdiSurface {
             COL_BG,
         );
 
-        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
-        let used = self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
-        // With frame generation the presented FPS follows; the badge moves
-        // right past it so the second value is never cut off.
+        // With frame generation the presented FPS leads, then the frame time,
+        // and the real FPS trails tagged `real`; without it, just fps and ms.
+        // The three values sit one space apart (a touch tighter than before)
+        // so the badge never cuts the trailing real rate off.
         let mut badge_x = BADGE_X;
         if let Some(g) = s.fg {
-            let extra = if g.measured {
-                format!("  ={:5.1} FPS", g.presented_fps)
+            let head = if g.measured {
+                format!("{:5.1} FPS {:5.1} ms", g.presented_fps, s.ms)
             } else {
-                format!("  ~{:5.1} FPS", g.presented_fps)
+                format!("~{:5.1} FPS {:5.1} ms", g.presented_fps, s.ms)
             };
-            let extra_used = self.text(
+            let used = self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(g.presented_fps));
+            let real = format!(" {:5.1} real", s.fps);
+            let real_used = self.text(
                 self.font_head,
                 9 + used,
                 6,
                 self.wide - used - 18,
-                &extra,
-                fps_col(g.presented_fps),
+                &real,
+                fps_col(s.fps),
             );
-            badge_x = badge_x.max(9 + used + extra_used + 12);
+            badge_x = badge_x.max(9 + used + real_used + 12);
+        } else {
+            let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
+            self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
         }
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
