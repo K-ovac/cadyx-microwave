@@ -950,26 +950,53 @@ pub(crate) fn allocation_info(
     info
 }
 
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`.
+const TIGHT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+
+/// Whether `device` places resources with tight alignment
+/// (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`, a tier of 1 or more).
+fn tight(device: &ID3D12Device) -> bool {
+    static TIER: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *TIER.get_or_init(|| {
+        let mut tier = 0i32;
+        // SAFETY: the feature's data is one tier, written in place.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE(54), (&raw mut tier).cast(), size_of::<i32>() as u32)
+        };
+        let tier = if asked.is_ok() { tier } else { 0 };
+        tracing::info!(tier, "pool: the host's tight alignment tier");
+        tier
+    }) >= 1
+}
+
 pub(crate) unsafe fn texture_with_growth(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
     grow: bool,
 ) -> Option<ID3D12Resource> {
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most): 64 KiB each otherwise.
+    // Asked with tight alignment where the host has it: the piece is then
+    // what the host says the texture takes at the alignment it says, less
+    // than 64 KiB for a small one (at 64 KiB each, 1.1 GB of 2.7 GB of
+    // pieces was rounding), and as before for a large one. The host is asked
+    // once and never refuses a texture for the flag, so the description the
+    // size was asked for is the one the texture is made with.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
     d.Alignment = 0;
-    // SAFETY: plain queries.
-    let mut info = allocation_info(device, d);
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = allocation_info(device, d);
+    if tight(device) {
+        d.Flags |= TIGHT;
     }
+    let info = allocation_info(device, d);
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    // A block is a heap aligned to 64 KiB, and a piece's place in it is only
+    // as aligned as that: a texture wanting more (a multisampled one wants
+    // 4 MiB) would be misplaced. None comes here (the one caller sends only
+    // single-sampled ones, and the heaps take no render targets); if one
+    // ever does, this says so in a debug build.
+    debug_assert!(info.Alignment <= 64 << 10, "a texture aligned past a block's 64 KiB: {}", info.Alignment);
     let mut dropped = Vec::new();
     let taken = lock(&TEXTURES).take_piece(
         info.SizeInBytes,
